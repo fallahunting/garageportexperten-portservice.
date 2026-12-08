@@ -13,6 +13,42 @@ const sharedLoginPreview=live&&new URLSearchParams(location.search).get('test-lo
 const publicTest=live&&config.PUBLIC_TEST===true&&!sharedLoginPreview;
 const sharedLogin=live&&!publicTest&&(config.SHARED_LOGIN===true||sharedLoginPreview);
 let client=null;
+const sharedAccountEmail='martin.olsson@garageportexperten.se';
+const recoveryRedirect='https://gpe.palladiumfastigheter.se/';
+const recoveryHash=new URLSearchParams(location.hash.slice(1));
+const recoveryQuery=new URLSearchParams(location.search);
+const recoveryRequested=recoveryHash.get('type')==='recovery'||recoveryQuery.get('type')==='recovery'||recoveryHash.has('error_code')||recoveryQuery.has('error_code');
+function recoveryScreen(body){
+ $('#app').innerHTML='<div class="login"><div class="brand smallbrand"><img src="./assets/gpe-app-icon-192.png?v=6" alt="GPE Finspång Service App" class="gpe-menu-logo" /></div><div class="loginbody">'+body+'</div></div>';
+}
+function recoveryFailure(){
+ recoveryScreen('<h2>Länken kan inte användas</h2><p>Återställningslänken är ogiltig eller har gått ut. Gå tillbaka och begär ett nytt mejl.</p><a class="action" href="'+recoveryRedirect+'">Till inloggningen</a>');
+}
+async function startPasswordRecovery(){
+ // Use an isolated, in-memory client; an existing app session is not a recovery session.
+ const sdk=await import('https://esm.sh/@supabase/supabase-js@2.49.4');
+ const recoveryClient=sdk.createClient(config.SUPABASE_URL,config.SUPABASE_ANON_KEY,{auth:{storageKey:'gpe-password-recovery',persistSession:false,autoRefreshToken:false,detectSessionInUrl:true}});
+ const {data,error}=await recoveryClient.auth.getSession();
+ history.replaceState(null,'',location.pathname);
+ if(error||!data?.session||recoveryHash.get('type')!=='recovery'){recoveryFailure();return;}
+ const verified=await recoveryClient.auth.getUser();
+ if(verified.error||!verified.data?.user||(sharedLogin&&verified.data.user.email?.toLowerCase()!==sharedAccountEmail)){recoveryFailure();return;}
+ recoveryScreen('<h2>Välj nytt lösenord</h2><p>Välj minst 12 tecken och upprepa lösenordet.</p><form id="recoveryform"><div class="field"><label for="new-password">Nytt lösenord</label><input id="new-password" name="password" type="password" autocomplete="new-password" minlength="12" required></div><div class="field"><label for="repeat-password">Upprepa lösenord</label><input id="repeat-password" name="repeat" type="password" autocomplete="new-password" minlength="12" required></div><button class="action" type="submit">Spara nytt lösenord</button><p id="recovery-status" role="status" aria-live="polite"></p></form><a href="'+recoveryRedirect+'">Tillbaka till inloggningen</a>');
+ $('#recoveryform').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget,button=form.querySelector('button'),status=$('#recovery-status');
+  const password=form.elements.password.value;
+  if(password!==form.elements.repeat.value){status.textContent='Lösenorden är inte lika.';return;}
+  if(password.length<12){status.textContent='Använd minst 12 tecken.';return;}
+  button.disabled=true;status.textContent='Sparar nytt lösenord…';
+  try{
+   const {error}=await recoveryClient.auth.updateUser({password});
+   if(error)throw error;
+   try{await recoveryClient.auth.signOut({scope:'local'});}catch(e){console.warn('Recovery sign-out failed',e);}
+   recoveryScreen('<h2>Lösenordet är ändrat</h2><p>Du kan nu logga in med ditt nya lösenord. Informera övriga montörer om det gemensamma lösenordet har ändrats.</p><a class="action" href="'+recoveryRedirect+'">Till inloggningen</a>');
+  }catch(e){status.textContent='Lösenordet kunde inte sparas. '+(e.message||'Begär en ny återställningslänk.');button.disabled=false;}
+ });
+}
 const months=(s,n)=>{const d=new Date(s+'T12:00:00');const t=new Date(d.getFullYear(),d.getMonth()+n,1,12);t.setDate(Math.min(d.getDate(),new Date(t.getFullYear(),t.getMonth()+1,0).getDate()));return t.toISOString().slice(0,10)};
 const sys={profile:null,user:null,view:'home',selectedCustomer:null,selectedJob:null,selectedJE:null,groupOpen:{},filter:'',banner:'',alertClass:'',modal:null,templates:[],tables:{},signedIn:false,busy:false,mailReady:live&&config.REPORT_EMAIL_ENABLED};
 let items=[];
@@ -69,6 +105,7 @@ async function prepareDueJobs(){
 }
 async function init(){
  try{
+   if(live&&recoveryRequested){await startPasswordRecovery();return;}
    const res=await fetch('./checklists.json',{cache:'no-store'});if(!res.ok)throw Error('Checklistefilen kunde inte läsas');items=await res.json();
    sys.templates=[...new Map(items.map(p=>[p.template,p.template_name])).entries()].map(([id,name])=>({id,name})).sort((a,b)=>a.name.localeCompare(b.name,'sv'));
    if(live){
@@ -168,8 +205,23 @@ function render(){if(!sys.signedIn)return renderLogin();let title='',sub='',body
  shell(title,sub,body);
 }
 function renderLogin(){
- $('#app').innerHTML=`<div class="login"><div class="brand smallbrand"><img src="./assets/gpe-app-icon-192.png?v=6" alt="GPE Finspång Service App" class="gpe-menu-logo" /></div><div class="loginbody"><h2>Portservice – logga in</h2><form id="loginform"><div class="field"><label>${sharedLogin?'Användarnamn':'E-post'}</label><input type="text" name="email" required autocomplete="username" ${sharedLogin?'value="Balto"':''} /></div><div class="field"><label>Lösenord</label><input name="password" type="password" required autocomplete="current-password"/></div><button class="action" type="submit">Logga in</button></form><p class="small muted">${sharedLogin?'Alla använder samma inloggning och väljer sedan aktiv montör.':'Alla montörer har egna konton. Nya användare läggs till av administratören.'}</p></div></div>`;
+ $('#app').innerHTML=`<div class="login"><div class="brand smallbrand"><img src="./assets/gpe-app-icon-192.png?v=6" alt="GPE Finspång Service App" class="gpe-menu-logo" /></div><div class="loginbody"><h2>Portservice – logga in</h2><form id="loginform"><div class="field"><label>${sharedLogin?'Användarnamn':'E-post'}</label><input type="text" name="email" required autocomplete="username" ${sharedLogin?'value="Balto"':''} /></div><div class="field"><label>Lösenord</label><input name="password" type="password" required autocomplete="current-password"/></div><div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center"><button class="action" type="submit">Logga in</button><button type="button" class="action" id="forgot-password">Glömt lösenord</button></div><p id="forgot-status" class="small" role="status" aria-live="polite"></p></form><p class="small muted">${sharedLogin?'Alla använder samma inloggning och väljer sedan aktiv montör.':'Alla montörer har egna konton. Nya användare läggs till av administratören.'}</p></div></div>`;
 }
+async function requestPasswordRecovery(){
+ const button=$('#forgot-password'),status=$('#forgot-status');
+ const email=sharedLogin?sharedAccountEmail:$('#loginform input[name="email"]').value.trim();
+ if(!email||!email.includes('@')){status.textContent='Ange din e-postadress först.';return;}
+ button.disabled=true;status.textContent='Begär återställningsmejl…';
+ try{
+  const {error}=await client.auth.resetPasswordForEmail(email,{redirectTo:recoveryRedirect});
+  if(error)throw error;
+  status.textContent='Om kontot kan återställas skickas en länk till den registrerade e-postadressen. Kontrollera även skräpposten.';
+ }catch(e){
+  status.textContent='Kunde inte begära återställningsmejl. Försök igen senare eller kontakta administratören.';
+  console.warn('Recovery request failed',e.message);
+ }finally{setTimeout(()=>{if(button.isConnected)button.disabled=false;},60000);}
+}
+document.addEventListener('click',event=>{if(event.target.closest('#forgot-password'))void requestPasswordRecovery();});
 function renderHome(){
  const homeBrand='<div class="gpe-home-brand"><img src="./assets/gpe-mascot-banner.webp?v=6" alt="GPE Finspång Service App – apa med verktyg" /></div>';
  const today=new Date().toISOString().slice(0,10),soon=new Date(Date.now()+10*86400000).toISOString().slice(0,10);
@@ -672,7 +724,7 @@ async function handleAction(a,btn){
 }
 async function handleSubmit(ev){const form=ev.target;if(!['loginform','customerform','equipmentform','jobform'].includes(form.id))return;ev.preventDefault();if(form.dataset.saving==='1')return;form.dataset.saving='1';const status=document.createElement('p');status.className='small muted save-status';status.textContent='Sparar, vänta…';form.append(status);const f=new FormData(form);const v=key=>String(f.get(key)||'').trim();
  try{
-  if(form.id==='loginform'){const {error}=await client.auth.signInWithPassword({email:sharedLogin?'martin.olsson@garageportexperten.se':v('email'),password:v('password')});if(error)throw error;return;}
+  if(form.id==='loginform'){const {error}=await client.auth.signInWithPassword({email:sharedLogin?sharedAccountEmail:v('email'),password:String(f.get('password')||'')});if(error)throw error;return;}
   if(form.id==='customerform'){
    if(![3,6,12].includes(Number(v('service_interval_months'))))throw Error('Välj 3, 6 eller 12 månaders serviceintervall för kunden.');
    const rec={customer_type:v('customer_type'),name:v('name'),address:v('address'),contact:v('contact'),phone:v('phone'),email:v('email'),service_interval_months:Number(v('service_interval_months'))};
