@@ -46,3 +46,8 @@ input,select,textarea{font-size:16px}
 .remaining-item{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;min-height:46px;padding:8px 10px;border:0;border-top:1px solid var(--line);background:#fff;color:var(--ink);text-align:left}
 .remaining-item span:first-child{min-width:0;overflow-wrap:anywhere}.remaining-item .small{white-space:nowrap}
 .remaining-item.current{background:#e8f3fa;font-weight:700}
+/* Ange adress på flera portar */
+.port-group{border-top:1px solid var(--line);padding:6px 0}
+.port-check{display:flex;align-items:center;gap:12px;min-height:44px;padding:4px 0;cursor:pointer}.port-check.sub{padding-left:22px}
+.port-check input{width:22px;height:22px;min-height:0;flex:none;padding:0}
+.port-save{position:sticky;bottom:-20px;background:#fff;padding:12px 0 20px;border-top:1px solid var(--line)}
