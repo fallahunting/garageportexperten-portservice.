@@ -106,10 +106,9 @@ async function prepareDueJobs(){
 async function init(){
  try{
    if(live&&recoveryRequested){await startPasswordRecovery();return;}
-   const res=await fetch('./checklists.json',{cache:'no-store'});if(!res.ok)throw Error('Checklistefilen kunde inte läsas');items=await res.json();
+   const [res,supabase]=await Promise.all([fetch('./checklists.json',{cache:'no-cache'}),live?import('https://esm.sh/@supabase/supabase-js@2.49.4'):null]);if(!res.ok)throw Error('Checklistefilen kunde inte läsas');items=await res.json();
    sys.templates=[...new Map(items.map(p=>[p.template,p.template_name])).entries()].map(([id,name])=>({id,name})).sort((a,b)=>a.name.localeCompare(b.name,'sv'));
    if(live){
-     const supabase=await import('https://esm.sh/@supabase/supabase-js@2.49.4');
      createClient=supabase.createClient;
      client=createClient(config.SUPABASE_URL,config.SUPABASE_ANON_KEY,{auth:{persistSession:sharedLogin,autoRefreshToken:sharedLogin,detectSessionInUrl:false}});
      if(publicTest){
@@ -158,10 +157,56 @@ async function updateRow(table,rowid,patch){
  if(!live){const row=first(sys.tables[table],r=>r.id===rowid);if(!row)throw Error('Posten saknas');Object.assign(row,patch);persist();return row;}
  const {data,error}=await client.from(table).update(patch).eq('id',rowid).select('*').single();if(error)throw error;return data;
 }
+// Kontrollsvar och äldre servicehistorik är det mesta av datan. De hämtas först när ett uppdrag eller en kund öppnas.
+const loadedJobs=new Set(),loadedLegacy=new Set(),pendingLoads=new Map(),loadErrors=new Map();
+let dataVersion=0;
+async function fetchPages(build){const all=[];for(let from=0;;from+=1000){const {data,error}=await build().order('id').range(from,from+999);if(error)throw error;all.push(...data);if(data.length<1000)return all;}}
+const fetchAnswers=async jobId=>(await fetchPages(()=>client.from('inspection_answers').select('*,job_equipment!inner(job_id)').eq('job_equipment.job_id',jobId))).map(({job_equipment,...a})=>a);
+const fetchLegacy=cid=>Promise.all(['legacy_service_imports','legacy_service_issues'].map(t=>fetchPages(()=>client.from(t).select('*').eq('customer_id',cid))));
+const pendingBrist=a=>a.answer==='Brist'&&!a.description?.trim();
+function applyAnswers(jobId,rows){
+ const ids=new Set(table('job_equipment').filter(x=>x.job_id===jobId).map(x=>x.id)),key=a=>a.job_equipment_id+'|'+a.item_id;
+ // En Brist som väntar på beskrivning finns bara i appen och får inte försvinna vid uppdatering.
+ const local=jobBy(jobId)?.status==='draft'?table('inspection_answers').filter(a=>ids.has(a.job_equipment_id)&&pendingBrist(a)):[],keep=new Set(local.map(key));
+ sys.tables.inspection_answers=[...table('inspection_answers').filter(a=>!ids.has(a.job_equipment_id)),...rows.filter(a=>!keep.has(key(a))),...local];loadedJobs.add(jobId);
+}
+function applyLegacy(cid,[imports,issues]){
+ sys.tables.legacy_service_imports=[...table('legacy_service_imports').filter(x=>x.customer_id!==cid),...imports];
+ sys.tables.legacy_service_issues=[...table('legacy_service_issues').filter(x=>x.customer_id!==cid),...issues];loadedLegacy.add(cid);
+}
+const jobReady=job=>!live||loadedJobs.has(job.id)&&(job.status!=='draft'||loadedLegacy.has(job.customer_id));
+const legacyReady=cid=>!live||loadedLegacy.has(cid);
+// Hämtar en sak åt gången per nyckel. Svar som hunnit bli gamla efter en uppdatering kastas och hämtas om.
+function loadOnce(key,run){if(pendingLoads.has(key))return pendingLoads.get(key);const p=(async()=>{loadErrors.delete(key);for(;;){const v=dataVersion,apply=await run();if(v===dataVersion){apply();return;}}})().finally(()=>pendingLoads.delete(key));pendingLoads.set(key,p);return p;}
+const loadLegacy=cid=>legacyReady(cid)?Promise.resolve():loadOnce('kund:'+cid,async()=>{const d=await fetchLegacy(cid);return()=>applyLegacy(cid,d);});
+const loadAnswers=jobId=>!live||loadedJobs.has(jobId)?Promise.resolve():loadOnce('jobb:'+jobId,async()=>{const d=await fetchAnswers(jobId);return()=>applyAnswers(jobId,d);});
+const loadJob=job=>Promise.all([loadAnswers(job.id),job.status==='draft'?loadLegacy(job.customer_id):null]);
+// Anropas från vyerna: startar hämtningen och ritar om när den är klar.
+function loadingView(key,start,what){
+ if(loadErrors.has(key))return `<div class="warning" role="alert"><strong>${esc(what)} kunde inte hämtas.</strong><p class="small">Kontrollera täckningen. Inget har gått förlorat.</p><button class="action" data-retry-load="${esc(key)}">Försök igen</button></div>`;
+ const token='vy:'+key;if(!pendingLoads.has(token)){const p=start().catch(e=>{loadErrors.set(key,e);}).finally(()=>{pendingLoads.delete(token);render();});pendingLoads.set(token,p);}
+ return `<p class="muted" role="status">Hämtar ${esc(what.toLowerCase())} …</p>`;
+}
+let catalogLoaded=false;
+async function loadCatalog(){if(!live||catalogLoaded)return;try{sys.tables.equipment_catalog=await getRows('equipment_catalog');catalogLoaded=true;if($('#equipmentform'))refreshCatalogInputs();}catch(e){console.warn('Förslagsregistret kunde inte hämtas',e.message);}}
 async function refresh(){
- const names=['organizations','profiles','customers','equipment','service_jobs','job_equipment','inspection_answers','issues','issue_service_checks','legacy_service_imports','legacy_service_issues','equipment_catalog'];
- const rows=await Promise.all(names.map(t=>getRows(t,{})));
- names.forEach((name,i)=>sys.tables[name]=rows[i]);
+ if(!live){render();return;}
+ const names=['organizations','profiles','customers','equipment','service_jobs','job_equipment','issues','issue_service_checks'];
+ const openJob=sys.view==='checklist'?sys.selectedJob:null,known=openJob&&loadedJobs.has(openJob)?openJob:null;
+ const cids=[...new Set([known&&jobBy(known)?.customer_id,sys.view==='customers'&&sys.customerDetailOpen&&sys.selectedCustomer].filter(c=>c&&loadedLegacy.has(c)))];
+ const [rows,answers,legacy,extra]=await Promise.all([
+  Promise.all(names.map(t=>getRows(t,{}))),known?fetchAnswers(known):null,Promise.all(cids.map(fetchLegacy)),
+  Promise.all(['customer_pricing','service_billing'].map(t=>getRows(t).catch(()=>null)))]);
+ dataVersion++;
+ names.forEach((name,i)=>sys.tables[name]=rows[i]);['customer_pricing','service_billing'].forEach((name,i)=>sys.tables[name]=extra[i]||[]);
+ // Pris och kontorsutskick visas först när deras tabeller finns i databasen.
+ sys.officeReady=extra.every(Boolean);
+ // Allt annat är nu inaktuellt och hämtas igen när det öppnas. Väntande brister sparas kvar.
+ loadedJobs.clear();loadedLegacy.clear();loadErrors.clear();
+ sys.tables.inspection_answers=table('inspection_answers').filter(pendingBrist);
+ if(known&&jobBy(known))applyAnswers(known,answers);
+ cids.forEach((c,i)=>applyLegacy(c,legacy[i]));
+ void loadCatalog();
  if(publicTest||sharedLogin){
    const preferred=localStorage.getItem(TECHKEY);
    sys.profile=table('profiles').find(x=>x.user_id===preferred)||table('profiles')[0];
@@ -176,8 +221,10 @@ const customerBy=id=>first(table('customers'),x=>x.id===id);
 const equipBy=id=>first(table('equipment'),x=>x.id===id);
 const jobBy=id=>first(table('service_jobs'),x=>x.id===id);
 const jeBy=id=>first(table('job_equipment'),x=>x.id===id);
-const answersFor=jeid=>table('inspection_answers').filter(x=>x.job_equipment_id===jeid);
-const ansFor=(jeid,itemid)=>first(table('inspection_answers'),x=>x.job_equipment_id===jeid&&x.item_id===itemid);
+// Uppslag per port i stället för att söka igenom alla svar varje gång.
+let answerIndex={rows:null,n:-1,map:new Map()};
+const answersFor=jeid=>{const rows=table('inspection_answers');if(answerIndex.rows!==rows||answerIndex.n!==rows.length){const map=new Map();for(const a of rows){const l=map.get(a.job_equipment_id);if(l)l.push(a);else map.set(a.job_equipment_id,[a]);}answerIndex={rows,n:rows.length,map};}return answerIndex.map.get(jeid)||[];};
+const ansFor=(jeid,itemid)=>first(answersFor(jeid),x=>x.item_id===itemid);
 const templateTitle=id=>first(sys.templates,t=>t.id===id)?.name||id;
 const equipmentFor=custId=>table('equipment').filter(x=>x.customer_id===custId&&x.active!==false).sort((a,b)=>a.number.localeCompare(b.number,'sv',{numeric:true}));
 const jobsFor=custId=>table('service_jobs').filter(x=>!custId||x.customer_id===custId).sort((a,b)=>b.service_date.localeCompare(a.service_date));
@@ -188,10 +235,33 @@ const jobProgress=jobId=>{const jes=jesFor(jobId);let total=0,done=0,brists=0;
  for(const je of jes){const e=equipBy(je.equipment_id);if(!e)continue;const points=itemsFor(e);total+=points.length;for(const p of points){const a=ansFor(je.id,p.id);if(a&&(a.answer!=='Brist'||a.description?.trim()))done++;if(a?.answer==='Brist')brists++}}
  return {total,done,brists,n:jes.length};};
 const labelStatus=jeid=>{const je=jeBy(jeid),e=equipBy(je?.equipment_id);if(!e)return'–';const pts=itemsFor(e),ans=answersFor(jeid);const d=pts.filter(p=>{const a=first(ans,x=>x.item_id===p.id);return a&&(a.answer!=='Brist'||a.description?.trim())}).length;if(d<pts.length)return `${d}/${pts.length}`;return ans.some(a=>a.answer==='Brist')?'Brist':'OK'};
+const pointDone=(jeid,p)=>{const a=ansFor(jeid,p.id);return Boolean(a&&(a.answer!=='Brist'||a.description?.trim()));};
+const jeDone=jeid=>{const e=equipBy(jeBy(jeid)?.equipment_id);return !e||itemsFor(e).every(p=>pointDone(jeid,p));};
+// Tidigare brister som montören ännu inte tagit ställning till vid det här besöket.
+const openChecks=jeid=>{const je=jeBy(jeid);return issuesFor(je?.equipment_id).filter(i=>!table('issue_service_checks').some(x=>x.issue_id===i.id&&x.job_id===je.job_id)).length+table('legacy_service_issues').filter(i=>i.equipment_id===je?.equipment_id&&!['resolved','split','remaining'].includes(i.state)).length;};
+const portClear=jeid=>jeDone(jeid)&&!openChecks(jeid);
+const portName=jeid=>equipBy(jeBy(jeid)?.equipment_id)?.number||'Okänt objekt';
+function nextRemaining(jobId,from){const jes=jesFor(jobId),i=jes.findIndex(x=>x.id===from);return [...jes.slice(i+1),...jes.slice(0,Math.max(i,0))].find(x=>!portClear(x.id));}
+function remainingPanel(job,jes){if(job.status!=='draft'||!jes.length)return '';const left=jes.filter(x=>!portClear(x.id)),open=sys.remainingOpen??left.length<=5;
+ if(!left.length)return '<div class="notify success"><strong>Alla portar är klara.</strong> Avsluta servicen längst ner.</div>';
+ return `<div class="remaining"><button class="linkbtn" data-toggle-remaining aria-expanded="${open}">${open?'▾':'▸'} ${jes.length-left.length} av ${jes.length} klara · ${left.length} kvar</button>${open?`<div class="remaining-list">${left.map(x=>{const n=jeDone(x.id)?openChecks(x.id):0;return `<button class="remaining-item ${x.id===sys.selectedJE?'current':''}" data-go-port="${esc(x.id)}" ${x.id===sys.selectedJE?'aria-current="true"':''}><span>${esc(portName(x.id))}</span><span class="small">${n?n+(n===1?' tidigare brist':' tidigare brister'):esc(labelStatus(x.id))}</span></button>`;}).join('')}</div>`:''}</div>`;}
+let jumpedAt=0;
+function goToPort(jeid,note=''){sys.selectedJE=jeid;sys.groupOpen={};sys.portNote=note;jumpedAt=Date.now();render();const el=$(note?'#port-note':'#port-head');if(el)el.scrollIntoView({block:'start'});}
+// Går vidare bara när just den här åtgärden gjorde porten klar, så att montören kan rätta en redan klar port i lugn och ro.
+function advance(jeid,wasClear){
+ if(sys.view!=='checklist'||sys.selectedJE!==jeid||wasClear)return;
+ if(!portClear(jeid)){
+  if(jeDone(jeid)){sys.portNote='Kontrollpunkterna är klara. Ta ställning till de tidigare bristerna innan du går vidare.';render();$('#port-note')?.scrollIntoView({block:'start'});}
+  return;
+ }
+ const next=nextRemaining(sys.selectedJob,jeid);
+ if(next)return goToPort(next.id,portName(jeid)+' är klar. Nu visas '+portName(next.id)+'.');
+ sys.portNote='';render();$('#finish-service')?.scrollIntoView({block:'center'});
+}
 function shell(title,subtitle,content){
  const nav=[['home','⌂','Startsida'],['customers','▦','Kunder'],['jobs','☷','Serviceuppdrag'],['issues','!','Öppna brister']];
  const n=nav.map(([k,ico,lab])=>`<button class="${sys.view===k?'active':''}" data-nav="${k}">${ico} &nbsp; ${lab}</button>`).join('');
- const inner=`<div class="shell"><aside class="side" id="sidebar"><div class="brand gpe-menu-brand"><img src="./assets/gpe-app-icon-192.png?v=6" alt="GPE Finspång Service App" class="gpe-menu-logo" /></div><div class="nav">${n}</div><div class="sidefoot">${live&&!publicTest&&!sharedLogin?`${esc(sys.profile.display_name)}<br>${esc(sys.profile.role==='admin'?'Administratör':'Montör')}`:`<strong>${esc(sys.profile.display_name)}</strong><div class="muted small">Aktiv montör – byt längst upp i appen</div>`}</div></aside><div class="main">${sys.view==='home'?'<div class="gpe-top-brand"><img src="./assets/gpe-mascot-banner.webp?v=6" alt="GPE Finspång Service App" /></div>':''}<header class="topbar"><button class="mobilemenu" data-action="menu" aria-label="Öppna meny">☰ <span>Meny</span></button></header>${(publicTest||sharedLogin||!live)?`<div class="technician-bar"><label for="active-technician">Aktiv montör</label><select id="active-technician" aria-label="Välj aktiv montör">${optionList(table('profiles').filter(p=>p.active!==false).map(p=>[p.user_id,p.display_name]),sys.profile.user_id)}</select><span class="technician-hint">Nya kontrollsvar registreras på vald montör.</span></div>`:``}<main class="content"><h1>${esc(title)}</h1>${subtitle?`<p class="subhead">${esc(subtitle)}</p>`:''}${sys.banner?`<div class="notify ${sys.alertClass}">${esc(sys.banner)}</div>`:''}${content}<p class="footer">GPE Finspång Service App v6.2 ${publicTest?'· ÖPPEN TESTMILJÖ – uppgifter delas mellan alla besökare. Inga mejl skickas.':live?'· Företagsdatabas':'· LOKALT TEST – inga e-postutskick'}</p></main></div></div>`;
+ const inner=`<div class="shell"><aside class="side" id="sidebar"><div class="brand gpe-menu-brand"><img src="./assets/gpe-app-icon-192.png?v=6" alt="GPE Finspång Service App" class="gpe-menu-logo" /></div><div class="nav">${n}</div><div class="sidefoot">${live&&!publicTest&&!sharedLogin?`${esc(sys.profile.display_name)}<br>${esc(sys.profile.role==='admin'?'Administratör':'Montör')}`:`<strong>${esc(sys.profile.display_name)}</strong><div class="muted small">Aktiv montör – byt längst upp i appen</div>`}</div></aside><div class="main">${sys.view==='home'?'<div class="gpe-top-brand"><img src="./assets/gpe-mascot-banner.webp?v=6" alt="GPE Finspång Service App" /></div>':''}<header class="topbar"><button class="mobilemenu" data-action="menu" aria-label="Öppna meny">☰ <span>Meny</span></button></header>${(publicTest||sharedLogin||!live)?`<div class="technician-bar"><label for="active-technician">Aktiv montör</label><select id="active-technician" aria-label="Välj aktiv montör">${optionList(table('profiles').filter(p=>p.active!==false).map(p=>[p.user_id,p.display_name]),sys.profile.user_id)}</select><span class="technician-hint">Nya kontrollsvar registreras på vald montör.</span></div>`:``}<main class="content"><h1>${esc(title)}</h1>${subtitle?`<p class="subhead">${esc(subtitle)}</p>`:''}${sys.banner?`<div class="notify ${sys.alertClass}">${esc(sys.banner)}</div>`:''}${content}<p class="footer">GPE Finspång Service App v6.4 ${publicTest?'· ÖPPEN TESTMILJÖ – uppgifter delas mellan alla besökare. Inga mejl skickas.':live?'· Företagsdatabas':'· LOKALT TEST – inga e-postutskick'}</p></main></div></div>`;
  $('#app').innerHTML=inner+(sys.modal?`<div class="modalback"><div class="modal" role="dialog" aria-modal="true">${sys.modal}</div></div>`:'');
 }
 function render(){if(!sys.signedIn)return renderLogin();let title='',sub='',body='';
@@ -228,8 +298,9 @@ function renderHome(){
  const due=table('equipment').filter(e=>e.active&&e.next_service_on&&e.next_service_on<=soon&&(sys.profile.role==='admin'||!e.responsible_user||e.responsible_user===sys.user.id));
  const reminder30=new Date(Date.now()+30*86400000).toISOString().slice(0,10);
  const upcoming=table('equipment').filter(e=>e.active&&e.next_service_on&&e.next_service_on<=reminder30&&(sys.profile.role==='admin'||!e.responsible_user||e.responsible_user===sys.user.id)).sort((a,b)=>a.next_service_on.localeCompare(b.next_service_on));
- const pending=jobsFor().filter(j=>j.status==='draft');
- return `<div class="grid"><div class="card"><h3>Service inom 10 dagar</h3><div class="big-num">${due.length}</div><div class="muted small">Tilldelade objekt inklusive försenade</div></div></div><div class="card"><div class="toolbar"><h2>Pågående serviceuppdrag</h2><button data-action="new-job" class="action">+ Ny service</button></div>${pending.length?pending.slice(0,20).map(j=>`<div class="listrow"><div><strong>${esc(customerBy(j.customer_id)?.name)}</strong><div class="muted small">${esc(j.service_date)} · ${jobProgress(j.id).n} objekt</div></div><button class="action secondary" data-job="${esc(j.id)}">Fortsätt</button></div>`).join(''):'<p class="muted">Inga pågående serviceuppdrag.</p>'}</div><div class="card"><h2>Kommande påminnelser – 30 dagar</h2>${upcoming.length?upcoming.slice(0,30).map(e=>`<div class="listrow"><div><strong>${esc(customerBy(e.customer_id)?.name)} – ${esc(e.number)}</strong><div class="muted small">Nästa service ${esc(e.next_service_on)}</div></div><button class="action secondary" data-start-upcoming="${esc(e.id)}">Öppna service</button></div>`).join(''):'<p class="muted">Inga objekt att påminna om de närmaste 30 dagarna.</p>'}</div>`;
+ const byCustomer=new Map();for(const e of upcoming){const g=byCustomer.get(e.customer_id)||{first:e,n:0};g.n++;byCustomer.set(e.customer_id,g);}
+ const pending=jobsFor().filter(j=>j.status==='draft'),hasDraft=new Set(pending.map(j=>j.customer_id));
+ return `<div class="grid"><div class="card"><h3>Service inom 10 dagar</h3><div class="big-num">${due.length}</div><div class="muted small">Tilldelade objekt inklusive försenade</div></div></div><div class="card"><div class="toolbar"><h2>Pågående serviceuppdrag</h2><button data-action="new-job" class="action">+ Ny service</button></div>${pending.length?pending.slice(0,20).map(j=>`<div class="listrow"><div><strong>${esc(customerBy(j.customer_id)?.name)}</strong><div class="muted small">${esc(j.service_date)} · ${jesFor(j.id).length} objekt</div></div><button class="action secondary" data-job="${esc(j.id)}">Fortsätt</button></div>`).join(''):'<p class="muted">Inga pågående serviceuppdrag.</p>'}</div><div class="card"><h2>Kommande påminnelser – 30 dagar</h2>${byCustomer.size?[...byCustomer.values()].map(({first:e,n})=>`<div class="listrow"><div><strong>${esc(customerBy(e.customer_id)?.name)}</strong><div class="muted small">${n} objekt · ${e.next_service_on<today?'Försenad sedan':'Nästa service'} ${esc(e.next_service_on)}</div></div><button class="action secondary" data-start-upcoming="${esc(e.id)}">${hasDraft.has(e.customer_id)?'Fortsätt':'Öppna service'}</button></div>`).join(''):'<p class="muted">Inga objekt att påminna om de närmaste 30 dagarna.</p>'}</div>`;
 }
 function customerDirectionsUrl(c){const address=String(c?.address||'').trim();return address?'https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(address)+'&travelmode=driving&dir_action=navigate':'';}
 function customerDirectionsLink(c){const url=customerDirectionsUrl(c);return url?`<a class="action secondary" style="display:inline-flex;align-items:center;text-decoration:none" href="${esc(url)}" target="_blank" rel="noopener noreferrer" aria-label="Hitta till ${esc(c.name)} med Google Maps">Hitta dit ↗</a>`:'';}
@@ -237,19 +308,22 @@ function renderCustomers(){const objectCounts=new Map();for(const e of table('eq
  return `<div class="toolbar"><input class="search" id="filter" placeholder="Sök kund eller adress" value="${esc(sys.filter)}" aria-label="Sök kund"><button class="action" data-action="new-customer">+ Ny kund</button></div>${sys.selectedCustomer&&sys.customerDetailOpen?renderCustomerDetail():''}<div class="card">${list.length?list.sort((a,b)=>a.name.localeCompare(b.name,'sv')).map(c=>`<div class="listrow"><div><strong>${esc(c.name)}</strong><div class="small muted">${esc(c.customer_type)} · ${esc(c.address)} · ${objectCounts.get(c.id)||0} objekt</div><div class="small muted">${esc(c.email)}</div></div><div class="toolbar">${customerDirectionsLink(c)}<button class="action secondary" data-customer="${esc(c.id)}">Öppna</button></div></div>`).join(''):'<p>Ingen kund hittades.</p>'}</div>`;
 }
 function renderCustomerDetail(){const c=customerBy(sys.selectedCustomer);if(!c)return'';
- return `<div class="card"><div class="toolbar"><h2>${esc(c.name)}</h2><div class="right"><button class="action secondary" data-action="close-customer">Stäng kund</button><button class="action secondary" data-action="edit-customer">Redigera</button><button class="action" data-action="new-equipment">+ Objekt</button>${customerDirectionsLink(c)}<button class="action yellow" data-action="create-job">Starta service</button></div></div><p class="small muted">${esc(c.address)} · Kontakt: ${esc(c.contact)} · ${esc(c.phone)} · ${esc(c.email)}</p><h3>Registrerade objekt</h3>${equipmentFor(c.id).map(e=>`<div class="listrow"><div><strong>${esc(e.number)}</strong><div class="small muted">${esc(templateTitle(e.template_id))} ${e.manufacturer? '· '+esc(e.manufacturer):''} ${e.model?' '+esc(e.model):''} ${e.controller?'· Styrning '+esc(e.controller):''} · ${e.interval_months?e.interval_months+' mån':'Intervall ej valt'}${e.next_service_month?' · Nästa service '+esc(e.next_service_month):''}${e.order_number?' · Order '+esc(e.order_number):''}${e.inspection_registration_no?' · Bes.nr '+esc(e.inspection_registration_no):''}</div><div class="small muted">Besöksadress: ${esc(e.visit_address||'Inte angiven för porten')}</div></div><div class="toolbar"><button class="action secondary" data-edit-equipment="${esc(e.id)}">Redigera</button><button class="action secondary" data-replace-equipment="${esc(e.id)}">Byt ut</button><button class="action secondary" data-retire-equipment="${esc(e.id)}">Ta ur drift</button></div></div>`).join('')||'<p>Inga objekt ännu.</p>'}<div style="margin-top:24px;padding-top:16px;border-top:1px solid #d7e0e7"><strong>Kundadministration</strong><p class="small muted">Permanent radering av kunden och hela dess servicehistorik.</p><button type="button" class="action secondary" style="color:#a52b2b;border-color:#c87979" data-action="delete-customer">Ta bort kund</button></div><div style="margin-top:16px"><h3>Importerad servicehistorik</h3><p class="small muted">Tidigare FU-service, separat från nya kontrollsvar.</p>${table('legacy_service_imports').filter(h=>h.customer_id===c.id).length?'<p class="small">Juli 2026 · Patrik · '+table('legacy_service_imports').filter(h=>h.customer_id===c.id).length+' objekt registrerade</p>':''}${table('legacy_service_issues').filter(i=>i.customer_id===c.id&&i.state!=='split'&&i.state!=='resolved').length?'<p class="small">Tidigare anmärkningar: '+table('legacy_service_issues').filter(i=>i.customer_id===c.id).length+' objekt, status behöver kontrolleras vid nästa service.</p>':''}</div></div>`;
+ return `<div class="card"><div class="toolbar"><h2>${esc(c.name)}</h2><div class="right"><button class="action secondary" data-action="close-customer">Stäng kund</button><button class="action secondary" data-action="edit-customer">Redigera</button><button class="action" data-action="new-equipment">+ Objekt</button>${customerDirectionsLink(c)}<button class="action yellow" data-action="create-job">Starta service</button></div></div><p class="small muted">${esc(c.address)} · Kontakt: ${esc(c.contact)} · ${esc(c.phone)} · ${esc(c.email)}</p>${pricingSummary(c)}<h3>Registrerade objekt</h3>${equipmentFor(c.id).map(e=>`<div class="listrow"><div><strong>${esc(e.number)}</strong><div class="small muted">${esc(templateTitle(e.template_id))} ${e.manufacturer? '· '+esc(e.manufacturer):''} ${e.model?' '+esc(e.model):''} ${e.controller?'· Styrning '+esc(e.controller):''} · ${e.interval_months?e.interval_months+' mån':'Intervall ej valt'}${e.next_service_month?' · Nästa service '+esc(e.next_service_month):''}${e.order_number?' · Order '+esc(e.order_number):''}${e.inspection_registration_no?' · Bes.nr '+esc(e.inspection_registration_no):''}</div><div class="small muted">Besöksadress: ${esc(e.visit_address||'Inte angiven för porten')}</div></div><div class="toolbar"><button class="action secondary" data-edit-equipment="${esc(e.id)}">Redigera</button><button class="action secondary" data-replace-equipment="${esc(e.id)}">Byt ut</button><button class="action secondary" data-retire-equipment="${esc(e.id)}">Ta ur drift</button></div></div>`).join('')||'<p>Inga objekt ännu.</p>'}<div style="margin-top:24px;padding-top:16px;border-top:1px solid #d7e0e7"><strong>Kundadministration</strong><p class="small muted">Permanent radering av kunden och hela dess servicehistorik.</p><button type="button" class="action secondary" style="color:#a52b2b;border-color:#c87979" data-action="delete-customer">Ta bort kund</button></div><div style="margin-top:16px"><h3>Importerad servicehistorik</h3><p class="small muted">Tidigare FU-service, separat från nya kontrollsvar.</p>${legacyReady(c.id)?`${table('legacy_service_imports').filter(h=>h.customer_id===c.id).length?'<p class="small">Juli 2026 · Patrik · '+table('legacy_service_imports').filter(h=>h.customer_id===c.id).length+' objekt registrerade</p>':''}${table('legacy_service_issues').filter(i=>i.customer_id===c.id&&i.state!=='split'&&i.state!=='resolved').length?'<p class="small">Tidigare anmärkningar: '+table('legacy_service_issues').filter(i=>i.customer_id===c.id).length+' objekt, status behöver kontrolleras vid nästa service.</p>':''}`:loadingView('kund:'+c.id,()=>loadLegacy(c.id),'Servicehistoriken')}</div></div>`;
 }
 function renderEquipments(){let xs=table('equipment').filter(e=>e.active!==false);if(sys.filter)xs=xs.filter(e=>(e.number+' '+customerBy(e.customer_id)?.name+' '+e.manufacturer).toLowerCase().includes(sys.filter.toLowerCase()));return `<div class="toolbar"><input class="search" id="filter" placeholder="Sök portnummer, kund, fabrikat" value="${esc(sys.filter)}"><button class="action" data-action="new-equipment">+ Nytt objekt</button></div><div class="card">${xs.slice(0,300).map(e=>`<div class="listrow"><div><strong>${esc(e.number)}</strong> <span class="badge">${esc(templateTitle(e.template_id))}</span><div class="small muted">${esc(customerBy(e.customer_id)?.name)} · ${esc(e.visit_address||'Objektadress saknas')} · nästa ${esc(e.next_service_on||'Ej planerad')}</div></div><button class="action secondary" data-edit-equipment="${esc(e.id)}">Ändra</button></div>`).join('')||'<p>Inga serviceobjekt registrerade ännu.</p>'}</div>`;}
-function renderJobs(){return `<div class="toolbar"><div class="muted small">Ett uppdrag kan fortsätta flera dagar.</div><button class="action" data-action="new-job">+ Nytt serviceuppdrag</button></div><div class="card">${jobsFor().map(j=>`<div class="listrow"><div><strong>${esc(customerBy(j.customer_id)?.name)}</strong><div class="muted small">${esc(j.service_date)} · ${jobProgress(j.id).n} objekt</div></div><div class="right"><span class="badge ${j.status==='completed'?'good':'warn'}">${j.status==='completed'?'Avslutad':'Pågår'}</span><button class="action secondary" data-job="${esc(j.id)}">Öppna</button></div></div>`).join('')||'<p>Inga uppdrag finns ännu.</p>'}</div>`;}
+function renderJobs(){return `<div class="toolbar"><div class="muted small">Ett uppdrag kan fortsätta flera dagar.</div><button class="action" data-action="new-job">+ Nytt serviceuppdrag</button></div><div class="card">${jobsFor().map(j=>`<div class="listrow"><div><strong>${esc(customerBy(j.customer_id)?.name)}</strong><div class="muted small">${esc(j.service_date)} · ${jesFor(j.id).length} objekt</div></div><div class="right"><span class="badge ${j.status==='completed'?'good':'warn'}">${j.status==='completed'?'Avslutad':'Pågår'}</span><button class="action secondary" data-job="${esc(j.id)}">Öppna</button></div></div>`).join('')||'<p>Inga uppdrag finns ännu.</p>'}</div>`;}
 function intervalPanel(job){if(job.status!=='draft')return '';const es=jesFor(job.id).map(x=>equipBy(x.equipment_id)).filter(Boolean);return `<div class="card"><h2>Serviceintervall</h2><p class="small muted">Välj ett intervall för alla portar eller ändra en port separat.</p><div class="toolbar">${[3,6,12].map(n=>`<button class="action secondary" data-interval-all="${n}">${n} månader – alla</button>`).join('')}</div>${es.map(e=>`<div class="listrow"><strong>${esc(e.number)}</strong><select style="max-width:165px" data-interval-object="${esc(e.id)}">${optionList([['','Välj intervall'],['3','3 månader'],['6','6 månader'],['12','12 månader']],String(e.interval_months||''))}</select></div>`).join('')}</div>`;}
 function renderChecklist(){const job=jobBy(sys.selectedJob);if(!job)return `<div class="card"><p>Välj först ett serviceuppdrag.</p><button class="action" data-nav="jobs">Visa serviceuppdrag</button></div>`;
- const customer=customerBy(job.customer_id),jes=jesFor(job.id),p=jobProgress(job.id);if(!sys.selectedJE||!jes.some(x=>x.id===sys.selectedJE))sys.selectedJE=jes[0]?.id;
+ if(!jobReady(job))return `<div class="card"><div class="toolbar"><h2>${esc(customerBy(job.customer_id)?.name)}</h2><button class="action secondary" data-nav="jobs">Alla uppdrag</button></div>${loadingView('uppdrag:'+job.id,()=>loadJob(job),'Kontrollsvaren')}</div>`;
+ const customer=customerBy(job.customer_id),jes=jesFor(job.id),p=jobProgress(job.id);if(!sys.selectedJE||!jes.some(x=>x.id===sys.selectedJE))sys.selectedJE=(job.status==='draft'&&jes.find(x=>!jeDone(x.id))||jes[0])?.id;
  const je=jeBy(sys.selectedJE),eq=equipBy(je?.equipment_id);
- return `<div class="card"><div class="toolbar"><div><h2>${esc(customer?.name)}</h2>${['BRF','Samfällighet'].includes(customer?.customer_type)?'<p class="small muted">Förenklad service – kontrollera varje port separat och dokumentera brister.</p>':''}<div class="muted small">${esc(job.service_date)} · ${esc(job.status==='completed'?'Avslutad service':'Pågående service')}</div></div><button class="action secondary" data-nav="jobs">Alla uppdrag</button></div><div class="row small"><span>${p.done} / ${p.total} kontrollpunkter</span><span>${p.brists} registrerade brister</span></div><div class="progress" style="margin:9px 0 15px"><div style="width:${p.total?100*p.done/p.total:0}%"></div></div><div class="field"><label for="equips">Välj serviceobjekt (${jes.length} st)</label><select id="equips">${jes.map((j,i)=>{const e=equipBy(j.equipment_id);return`<option value="${esc(j.id)}" ${j.id===sys.selectedJE?'selected':''}>${esc(e?.number||'Okänt objekt')} – ${esc(labelStatus(j.id))}</option>`}).join('')}</select></div>${job.status==='completed'?'<p class="small muted">Arkiverat serviceuppdrag – endast läsning. Kontrollsvaren nedan är sparade från servicedatumet.</p>':''}${eq?renderIndividual(je,eq,job):'<p>Inga objekt kopplade.</p>'}</div>${intervalPanel(job)}${job.status==='draft'?`<div class="card"><div class="toolbar"><div><h2>Färdigställ kundens service</h2><p class="small muted">Alla obligatoriska kontroller och bristbeskrivningar måste vara klara.</p></div><button class="action secondary" data-action="cancel-draft">Avbryt / börja om</button><button class="action yellow" data-action="finalize">Avsluta service</button></div></div>`:`<div class="card"><h2>Service avslutad</h2><div class="toolbar"><button class="action" data-action="pdf">Hämta gemensamt PDF-protokoll</button></div><div class="toolbar" style="margin-top:10px">${live&&job.email_status!=='sent'&&job.email_status!=='sending'&&job.email_status!=='needs_review'?'<button class="action yellow" data-action="send-pdf">Skicka PDF-protokoll</button>':''}</div><p class="small muted">E-post: ${esc(job.email_status==='sent'?'Skickat till kund och Garageportexperten':job.email_status==='sending'?'Utskick pågår':job.email_status==='needs_review'?'Utskicket behöver kontrolleras':job.email_status==='failed'?'Utskick misslyckades':'Ännu inte skickat')}</p></div>`}`;
+ return `<div class="card"><div class="toolbar"><div><h2>${esc(customer?.name)}</h2>${['BRF','Samfällighet'].includes(customer?.customer_type)?'<p class="small muted">Förenklad service – kontrollera varje port separat och dokumentera brister.</p>':''}<div class="muted small">${esc(job.service_date)} · ${esc(job.status==='completed'?'Avslutad service':'Pågående service')}</div></div><button class="action secondary" data-nav="jobs">Alla uppdrag</button></div><div class="row small"><span>${p.done} / ${p.total} kontrollpunkter</span><span>${p.brists} registrerade brister</span></div><div class="progress" style="margin:9px 0 15px"><div style="width:${p.total?100*p.done/p.total:0}%"></div></div><div class="field"><label for="equips">Välj serviceobjekt (${jes.length} st)</label><select id="equips">${jes.map((j,i)=>{const e=equipBy(j.equipment_id);return`<option value="${esc(j.id)}" ${j.id===sys.selectedJE?'selected':''}>${esc(e?.number||'Okänt objekt')} – ${esc(labelStatus(j.id))}</option>`}).join('')}</select></div>${remainingPanel(job,jes)}${sys.portNote?`<div class="notify success" id="port-note" role="status">${esc(sys.portNote)}</div>`:''}${job.status==='completed'?'<p class="small muted">Arkiverat serviceuppdrag – endast läsning. Kontrollsvaren nedan är sparade från servicedatumet.</p>':''}${eq?renderIndividual(je,eq,job):'<p>Inga objekt kopplade.</p>'}</div>${intervalPanel(job)}${job.status==='draft'?`<div class="card" id="finish-service"><div class="toolbar"><div><h2>Färdigställ kundens service</h2><p class="small muted">Alla obligatoriska kontroller och bristbeskrivningar måste vara klara.</p></div><button class="action secondary" data-action="cancel-draft">Avbryt / börja om</button><button class="action yellow" data-action="finalize">Avsluta service</button></div></div>`:`<div class="card"><h2>Service avslutad</h2><div class="toolbar"><button class="action" data-action="pdf">Hämta gemensamt PDF-protokoll</button></div><div class="toolbar" style="margin-top:10px">${live&&job.email_status!=='sent'&&job.email_status!=='sending'&&job.email_status!=='needs_review'?'<button class="action yellow" data-action="send-pdf">Skicka PDF-protokoll</button>':''}</div><p class="small muted">E-post: ${esc(job.email_status==='sent'?'Skickat till kund':job.email_status==='sending'?'Utskick pågår':job.email_status==='needs_review'?'Utskicket behöver kontrolleras':job.email_status==='failed'?'Utskick misslyckades':'Ännu inte skickat')}</p></div>${officePanel(job)}`}`;
 }
 function renderIndividual(je,e,job){const pts=itemsFor(e);const cats=[...new Set(pts.map(x=>x.group))];const done=pts.filter(p=>{const a=ansFor(je.id,p.id);return a&&(a.answer!=='Brist'||a.description.trim())}).length;
  const open=job.status==='draft'?issuesFor(e.id):[],legacy=job.status==='draft'?table('legacy_service_issues').filter(i=>i.equipment_id===e.id&&i.state!=='resolved'&&i.state!=='split'):[],legacyHtml=legacy.length?'<div class="warning"><strong>Tidigare brister från juli 2026</strong>'+legacy.map(i=>'<div class="listrow" style="align-items:flex-start;gap:12px"><div><div class="small">'+esc(i.description)+'</div><div class="small muted">Status: '+(i.state==='remaining'?'Kvitterad – kvarstående':'Ej verifierad')+(i.review_comment?' · '+esc(i.review_comment):'')+'</div></div><div class="toolbar"><button class="action secondary" data-legacy-review="'+esc(i.id)+'" data-legacy-state="resolved">Åtgärdad</button><button class="action secondary" data-legacy-review="'+esc(i.id)+'" data-legacy-state="remaining">Kvarstående</button></div></div>').join('')+'</div>':'',openHtml=open.length?`<div class="warning"><strong><span aria-hidden="true">⚠️ </span>Kontrollera tidigare brister (${open.length})</strong><p class="small">Välj Åtgärdad eller Kvarstående för varje tidigare brist. Kvarstående brister följer med till nästa service.</p>${open.map(i=>{const check=first(table('issue_service_checks'),x=>x.issue_id===i.id&&x.job_id===job.id);return `<div class="listrow" style="align-items:flex-start"><div><div class="small">${esc(i.description)}</div>${check?.decision==='kvarstar'?`<div class="small" style="color:#805b00;font-weight:700">✓ Kontrollerad – kvarstående${check.comment?' · '+esc(check.comment):''}</div>`:''}</div>${job.status==='draft'?`<div class="toolbar"><button class="action secondary" data-resolve="${esc(i.id)}">Åtgärdad</button><button class="action secondary" data-persist-issue="${esc(i.id)}" data-check-job="${esc(job.id)}">${check?.decision==='kvarstar'?'✓ Kvarstående':'Kvarstående'}</button></div>`:''}</div>`}).join('')}</div>`:'';
- return `<div class="row" style="margin:10px 0 13px"><div><strong>${esc(e.number)}</strong><div class="small muted">${esc(templateTitle(e.template_id))} · ${esc(e.manufacturer||'')} ${esc(e.model||'')} ${e.controller?'· Styrning '+esc(e.controller):''}</div></div><span class="badge ${done===pts.length?'good':'warn'}">${done} / ${pts.length} klara</span></div>${job.status==='draft'&&['BRF','Samfällighet'].includes(customerBy(e.customer_id)?.customer_type)?`<div class="toolbar" style="margin:12px 0"><button class="action yellow" data-approve-port="${esc(je.id)}" ${pts.every(p=>ansFor(je.id,p.id))?'disabled':''}>✓ Godkänn hela porten (${pts.filter(p=>!ansFor(je.id,p.id)).length} kvar)</button></div>`:''}${legacyHtml}${openHtml}${cats.map((cat,idx)=>renderGroup(je,e,job,cat,idx,pts.filter(p=>p.group===cat))).join('')}<div class="toolbar"><button class="action secondary" data-action="prev-equipment">← Föregående</button><button class="action" data-action="next-equipment">Nästa objekt →</button></div>`;
+ if(!cats.some(c=>(je.id+'|'+c) in sys.groupOpen)){const start=cats.find(c=>pts.some(p=>p.group===c&&!pointDone(je.id,p)))||cats[0];for(const c of cats)sys.groupOpen[je.id+'|'+c]=c===start;}
+ const next=job.status==='draft'?nextRemaining(job.id,je.id):null;
+ return `<div class="row" id="port-head" style="margin:10px 0 13px"><div><strong>${esc(e.number)}</strong><div class="small muted">${esc(templateTitle(e.template_id))} · ${esc(e.manufacturer||'')} ${esc(e.model||'')} ${e.controller?'· Styrning '+esc(e.controller):''}</div></div><span class="badge ${done===pts.length?'good':'warn'}">${done} / ${pts.length} klara</span></div>${job.status==='draft'&&['BRF','Samfällighet'].includes(customerBy(e.customer_id)?.customer_type)?`<div class="toolbar" style="margin:12px 0"><button class="action yellow" data-approve-port="${esc(je.id)}" ${pts.every(p=>ansFor(je.id,p.id))?'disabled':''}>✓ Godkänn hela porten (${pts.filter(p=>!ansFor(je.id,p.id)).length} kvar)</button></div>`:''}${legacyHtml}${openHtml}${cats.map((cat,idx)=>renderGroup(je,e,job,cat,idx,pts.filter(p=>p.group===cat))).join('')}<div class="toolbar"><button class="action secondary" data-action="prev-equipment">← Föregående</button><button class="action ${next?'secondary':''}" data-action="next-equipment">Nästa objekt →</button></div>${next?`<button class="action" style="width:100%;margin-top:10px" data-go-port="${esc(next.id)}">Nästa som är kvar: ${esc(portName(next.id))} →</button>`:''}`;
 }
 function renderGroup(je,e,job,cat,idx,pts){const key=je.id+'|'+cat;const expanded=sys.groupOpen[key]??(idx===0);const completed=pts.filter(p=>{const a=ansFor(je.id,p.id);return a&&(a.answer!=='Brist'||a.description.trim())}).length;
  const simplified=['BRF','Samfällighet'].includes(customerBy(e.customer_id)?.customer_type);const bulk=pts.filter(p=>(simplified||p.bulk&&!p.individual)&&!ansFor(je.id,p.id));const hasBrist=pts.some(p=>ansFor(je.id,p.id)?.answer==='Brist');
@@ -263,6 +337,57 @@ function renderReminders(){const now=new Date().toISOString().slice(0,10),to=new
  return `<div class="notify">Servicepåminnelserna ska gå till ansvarig montör, inte till kunden. Här visas objekt inom 10 dagar och försenade serviceobjekt. Automatiska påminnelsemejl aktiveras vid produktionssättning.</div><div class="card">${rs.map(e=>`<div class="listrow"><div><strong>${esc(customerBy(e.customer_id)?.name)} – ${esc(e.number)}</strong><div class="muted small">Nästa service ${esc(e.next_service_on)} · ${e.interval_months} månader</div></div><span class="badge ${e.next_service_on<now?'bad':'warn'}">${e.next_service_on<now?'Försenad':'Inom 10 dagar'}</span></div>`).join('')||'<p>Inga aktuella servicepåminnelser.</p>'}</div>`;
 }
 function optionList(data,current){return data.map(([value,label])=>`<option value="${esc(value)}" ${value===current?'selected':''}>${esc(label)}</option>`).join('')}
+// Priser visas bara för administratören i appen. Inloggningen är gemensam, så det är inte ett säkerhetsskydd.
+const isAdmin=()=>live&&sys.officeReady&&sys.profile?.role==='admin';
+const pricingFor=cid=>first(table('customer_pricing'),x=>x.customer_id===cid);
+const billingFor=jobId=>first(table('service_billing'),x=>x.job_id===jobId);
+const kr=v=>Number(v).toLocaleString('sv-SE',{minimumFractionDigits:2,maximumFractionDigits:2})+' kr';
+const typeLabel=t=>t?templateTitle(t):'Porttyp ej angiven';
+const customerTypes=cid=>{const m=new Map();for(const e of equipmentFor(cid)){const t=e.template_id||'';m.set(t,(m.get(t)||0)+1);}return [...m].sort((a,b)=>typeLabel(a[0]).localeCompare(typeLabel(b[0]),'sv'));};
+function parsePrice(v){const t=String(v||'').replace(/\s|kr/gi,'').replace(',','.');if(!t)return null;if(!/^\d+(\.\d{1,2})?$/.test(t)||!(Number(t)>0)||Number(t)>=1e9)throw Error('Ange priset som ett belopp, till exempel 1250 eller 1250,50.');return Number(t);}
+function pricingEstimate(cid){const p=pricingFor(cid),types=customerTypes(cid),n=types.reduce((a,x)=>a+x[1],0);if(!p)return null;
+ if(p.model==='visit')return {text:'Fast pris per besök',sum:p.visit_price};
+ if(p.model==='object')return {text:kr(p.object_price)+' per objekt × '+n,sum:p.object_price*n};
+ const missing=types.filter(([t])=>!p.type_prices?.[t]);
+ return missing.length?{text:'Pris per porttyp. Pris saknas för: '+missing.map(([t])=>typeLabel(t)).join(', '),sum:null}:{text:'Pris per porttyp',sum:types.reduce((a,[t,k])=>a+Number(p.type_prices[t])*k,0)};
+}
+function pricingSummary(c){if(!isAdmin())return '';const e=pricingEstimate(c.id);
+ return `<div class="listrow"><div><strong>Servicepris</strong><div class="small muted">${e?esc(e.text)+(e.sum!=null?' · <strong>'+esc(kr(e.sum))+' exkl. moms</strong>':''):'Inget pris inlagt'}</div></div><button class="action secondary" data-action="edit-pricing">${e?'Ändra pris':'Lägg in pris'}</button></div>`;}
+function pricingForm(c){const p=pricingFor(c.id)||{model:'visit',type_prices:{}},num=v=>v==null?'':String(v).replace('.',','),types=customerTypes(c.id);
+ const input=(name,label,v)=>`<div class="field"><label>${esc(label)}<input style="margin-top:6px" name="${esc(name)}" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(num(v))}"></label></div>`,panel=(m,html)=>`<div data-pricing-panel="${m}" ${p.model===m?'':'hidden'}>${html}</div>`;
+ return `<h2>Servicepris</h2><p class="small muted">${esc(c.name)} · kronor exkl. moms</p><form id="pricingform"><input type="hidden" name="customer_id" value="${esc(c.id)}"><div class="field"><label>Prismodell<select name="model">${optionList([['visit','Fast pris per besök'],['object','Samma pris per port/objekt'],['type','Olika pris per porttyp']],p.model)}</select></label></div>${panel('visit',input('visit_price','Pris per besök',p.visit_price))}${panel('object',input('object_price','Pris per port/objekt',p.object_price))}${panel('type',types.map(([t,n])=>input('type:'+t,typeLabel(t)+' ('+n+' st)',p.type_prices?.[t])).join('')||'<p>Kunden har inga objekt ännu.</p>')}<p class="small muted">Nytt pris gäller från nästa avslutade service. Gamla underlag ändras inte.</p><p class="small" role="alert" id="pricing-error" style="color:#a33"></p><div class="toolbar"><button type="button" class="action secondary" data-action="close-modal">Avbryt</button><button class="action" type="button" data-action="save-pricing">Spara pris</button></div></form>`;}
+async function savePricing(btn){const form=$('#pricingform'),err=$('#pricing-error');if(!form||btn.disabled)return;const f=new FormData(form),cid=f.get('customer_id'),model=f.get('model'),old=pricingFor(cid);err.textContent='';
+ try{
+  const rec={customer_id:cid,org_id:org(),model,visit_price:old?.visit_price??null,object_price:old?.object_price??null,type_prices:{...(old?.type_prices||{})},updated_at:new Date().toISOString(),updated_by:sys.user.id};
+  if(model==='visit')rec.visit_price=parsePrice(f.get('visit_price'));else if(model==='object')rec.object_price=parsePrice(f.get('object_price'));
+  else for(const [t] of customerTypes(cid)){const v=parsePrice(f.get('type:'+t));if(v)rec.type_prices[t]=v;else delete rec.type_prices[t];}
+  if(model==='visit'&&!rec.visit_price||model==='object'&&!rec.object_price||model==='type'&&!customerTypes(cid).some(([t])=>rec.type_prices[t]))throw Error('Ange ett pris.');
+  btn.disabled=true;btn.textContent='Sparar…';
+  const {data,error}=await client.from('customer_pricing').upsert(rec).select('*').single();if(error)throw error;
+  sys.tables.customer_pricing=[...table('customer_pricing').filter(x=>x.customer_id!==cid),data];sys.modal=null;notify('Priset är sparat.');
+ }catch(e){err.textContent=e.message||'Priset kunde inte sparas.';btn.disabled=false;btn.textContent='Spara pris';}
+}
+const officeSending=new Set();
+function officePanel(job){if(!live||!sys.officeReady||job.status!=='completed')return '';const b=billingFor(job.id),busy=officeSending.has(job.id),stamp=t=>new Date(t).toLocaleString('sv-SE',{dateStyle:'short',timeStyle:'short'});
+ const done=b?.office_status==='sent',priced=b&&!b.complete&&pricingEstimate(job.customer_id)?.sum!=null;
+ const status=busy?'Skickas till kontoret …':done?'Skickat till kontoret '+stamp(b.billing_sent_at):b?.office_status==='failed'?b.office_error+'.':b?.office_status==='sending'?'Utskick pågår eller avbröts. Försök igen om två minuter.':'Ännu inte skickat till kontoret';
+ const label=!b?'Skapa och skicka till kontoret':priced?'Uppdatera priset och skicka underlaget':done?'':'Skicka till kontoret';
+ return `<div class="card"><h2>Till kontoret</h2><p class="small muted">Serviceprotokoll och fakturaunderlag. ${esc(status)}</p>${isAdmin()&&b?`<p>${b.complete?'<strong>'+esc(kr(b.subtotal))+' exkl. moms</strong> · '+esc(kr(b.total))+' inkl. moms':'<strong>Pris saknas.</strong> Lägg in priset på kundkortet.'}</p>`:''}${label?`<button class="action" data-action="send-office" ${busy?'disabled':''}>${label}</button>`:''}</div>`;}
+// Kontorsutskicket är skilt från kundens. Ett fel här påverkar varken servicen eller kundens mejl.
+async function sendToOffice(jobId,prefix=''){
+ if(officeSending.has(jobId))return;officeSending.add(jobId);notify(prefix+'Protokoll och underlag skickas till kontoret …');let message,failed=false;
+ try{
+  const {error:billErr}=await client.rpc('ensure_service_billing',{p_job:jobId});if(billErr)throw billErr;
+  if(!jobBy(jobId)?.pdf_path)await generateProtocol(jobId,'store');
+  const {data,error}=await client.functions.invoke('send-office-report',{body:{job_id:jobId}});
+  if(error){let why='';try{why=(await error.context.json()).error||'';}catch(e){}throw Error(why||'Utskicket till kontoret kunde inte bekräftas.');}
+  if(!data?.sent)throw Error('Utskicket till kontoret kunde inte bekräftas.');
+  message='Protokoll och fakturaunderlag är skickade till kontoret.'+(data.complete?'':' Pris saknas för kunden.');
+ }catch(e){failed=true;message='Kontoret har inte fått allt: '+(e.message||e);}
+ finally{officeSending.delete(jobId);}
+ try{await refresh();}catch(e){message+=' Ladda om appen för aktuell status.';}
+ notify(prefix+message,failed);
+}
 function customerForm(c){const isEdit=!!c;return `<h2>${isEdit?'Ändra kund':'Ny kund'}</h2><form id="customerform"><input type="hidden" name="id" value="${esc(c?.id||'')}"><div class="field"><label>Kundtyp</label><select name="customer_type">${optionList(['Företag','BRF','Samfällighet'].map(x=>[x,x]),c?.customer_type||'Företag')}</select></div><div class="field"><label>Namn *</label><input name="name" required value="${esc(c?.name||'')}"></div><div class="field"><label>Serviceintervall för alla kundens portar</label><select name="service_interval_months" required>${optionList([['','Välj intervall'],['3','3 månader'],['6','6 månader'],['12','12 månader']],String(c?.service_interval_months||''))}</select><p class="small muted">Gäller alla portar hos kunden och ärvs av nya portar.</p></div><div class="field"><label>Adress</label><input name="address" value="${esc(c?.address||'')}"><p class="small muted">Ange besöksadress med gatunummer, postnummer och ort – används för Hitta dit i Google Maps.</p></div><div class="fieldgroup"><div class="field"><label>Kontaktperson</label><input name="contact" value="${esc(c?.contact||'')}"></div><div class="field"><label>Telefon</label><input name="phone" value="${esc(c?.phone||'')}"></div></div><div class="field"><label>E-post för serviceprotokoll</label><input type="email" name="email" value="${esc(c?.email||'')}"></div><div class="toolbar"><button type="button" class="action secondary" data-action="close-modal">Avbryt</button><button class="action" type="button" data-save-customer="yes">Spara kund</button></div></form>`;}
 function serviceTemplateOptions(selected){
  const groups=[
@@ -342,31 +467,46 @@ async function saveAnswer(jeid,itemid,answer,description=''){
  const {error}=await client.from('inspection_answers').upsert(record,{onConflict:'job_equipment_id,item_id'});if(error)throw error;
  if(a)Object.assign(a,record);else table('inspection_answers').push({id:id(),...record});
 }
+// Sparar många godkända punkter i ett enda anrop i stället för ett per punkt.
+async function saveOkAnswers(jeid,points){
+ if(!live){for(const p of points)await saveAnswer(jeid,p.id,'OK');return;}
+ const now=new Date().toISOString(),rows=points.map(p=>({org_id:org(),job_equipment_id:jeid,item_id:p.id,answer:'OK',description:'',author_id:sys.user.id,updated_at:now}));
+ // Svar som en annan montör hunnit registrera skrivs aldrig över.
+ const {error}=await client.from('inspection_answers').upsert(rows,{onConflict:'job_equipment_id,item_id',ignoreDuplicates:true});if(error)throw error;
+ const {data,error:readErr}=await client.from('inspection_answers').select('*').eq('job_equipment_id',jeid);if(readErr)throw readErr;
+ sys.tables.inspection_answers=[...table('inspection_answers').filter(x=>x.job_equipment_id!==jeid||x.answer==='Brist'&&!x.description?.trim()&&!data.some(d=>d.item_id===x.item_id)),...data];
+}
 async function onAnswer(jeid,itemid,answer){
  const a=ansFor(jeid,itemid);if(answer==='Brist'){
    if(a)Object.assign(a,{answer,description:a.answer==='Brist'?a.description:''});else table('inspection_answers').push({id:id(),org_id:org(),job_equipment_id:jeid,item_id:itemid,answer,description:'',author_id:sys.user.id});persist();render();return;
  }
  await saveAnswer(jeid,itemid,answer,'');render();
 }
-async function approveWholePort(jeid){const je=jeBy(jeid),e=equipBy(je?.equipment_id),job=jobBy(je?.job_id);if(!je||!e||!job||job.status!=='draft')return;const c=customerBy(e.customer_id);if(!['BRF','Samfällighet'].includes(c?.customer_type))return;const ps=itemsFor(e);if(ps.some(p=>ansFor(jeid,p.id)?.answer==='Brist')){notify('Porten har registrerade brister. Godkänn endast återstående punkter individuellt.',true);return;}const remaining=ps.filter(p=>!ansFor(jeid,p.id));if(!remaining.length){notify('Alla kontrollpunkter är redan besvarade.');return;}if(!confirm('Bekräftar du att alla '+remaining.length+' återstående kontrollpunkter på '+e.number+' har kontrollerats, är tillämpliga och godkända? Befintliga svar ändras inte.'))return;for(const p of remaining)await saveAnswer(jeid,p.id,'OK');render();}
+async function approveWholePort(jeid){const je=jeBy(jeid),e=equipBy(je?.equipment_id),job=jobBy(je?.job_id);if(!je||!e||!job||job.status!=='draft')return;const c=customerBy(e.customer_id);if(!['BRF','Samfällighet'].includes(c?.customer_type))return;const ps=itemsFor(e);if(ps.some(p=>ansFor(jeid,p.id)?.answer==='Brist')){notify('Porten har registrerade brister. Godkänn endast återstående punkter individuellt.',true);return;}const remaining=ps.filter(p=>!ansFor(jeid,p.id));if(!remaining.length){notify('Alla kontrollpunkter är redan besvarade.');return;}if(!confirm('Bekräftar du att alla '+remaining.length+' återstående kontrollpunkter på '+e.number+' har kontrollerats, är tillämpliga och godkända? Befintliga svar ändras inte.'))return;await saveOkAnswers(jeid,remaining);render();}
 async function onBulk(key){const [jeid,cat]=key.split('|'),e=equipBy(jeBy(jeid)?.equipment_id);
  const ps=itemsFor(e).filter(p=>p.group===cat);if(ps.some(p=>ansFor(jeid,p.id)?.answer==='Brist')){notify('Kategorin innehåller brister. Kontrollera punkterna individuellt.',true);return;}
  const simplified=['BRF','Samfällighet'].includes(customerBy(e.customer_id)?.customer_type);const allow=ps.filter(p=>(simplified||p.bulk&&!p.individual)&&!ansFor(jeid,p.id));
  if(!allow.length){notify('Inga återstående punkter att godkänna. Befintliga svar, inklusive Ej aktuellt, är bevarade.');return;}
  if(!confirm(`Har du kontrollerat de ${allow.length} återstående punkterna i ”${cat}” och är samtliga tillämpliga och utan brist? Markera eventuella Ej aktuellt individuellt först. Redan registrerade svar bevaras.`))return;
- for(const p of allow)await saveAnswer(jeid,p.id,'OK');render();
+ await saveOkAnswers(jeid,allow);render();
 }
-function changeJE(delta){const jes=jesFor(sys.selectedJob),i=jes.findIndex(je=>je.id===sys.selectedJE);if(jes[i+delta]){sys.selectedJE=jes[i+delta].id;sys.groupOpen={};window.scrollTo(0,0);render()}}
-async function doFinalize(){const j=jobBy(sys.selectedJob),jes=jesFor(j.id),progress=jobProgress(j.id);
+function changeJE(delta){sys.portNote='';const jes=jesFor(sys.selectedJob),i=jes.findIndex(je=>je.id===sys.selectedJE);if(jes[i+delta]){sys.selectedJE=jes[i+delta].id;sys.groupOpen={};window.scrollTo(0,0);render()}}
+async function doFinalize(){if(!jobReady(jobBy(sys.selectedJob))){notify('Kontrollsvaren hämtas fortfarande. Försök igen om en stund.',true);return;}const j=jobBy(sys.selectedJob),jes=jesFor(j.id),progress=jobProgress(j.id);
  if(progress.done!==progress.total){notify(`Det saknas ${progress.total-progress.done} kontrollresultat eller bristbeskrivningar. Slutför kontrollerna innan avslut.`,true);return;}
  const unplanned=jes.map(x=>equipBy(x.equipment_id)).filter(e=>![3,6,12].includes(e.interval_months));
  if(unplanned.length){notify('Välj serviceintervall för: '+unplanned.map(e=>e.number).join(', ')+'.',true);return;}
  const c=customerBy(j.customer_id);if(!confirm(`Avsluta service för ${c.name}? Alla ${jes.length} objekt blir låsta i servicehistoriken.`))return;
+ let finalized=false;
  try{
-   if(live){const {error}=await client.rpc('finalize_service_job',{p_job:j.id,p_technician:sys.user.id});if(error)throw error;await refresh();}
+   if(live){const {error}=await client.rpc('finalize_service_job',{p_job:j.id,p_technician:sys.user.id});if(error)throw error;finalized=true;await refresh();}
    else{Object.assign(j,{status:'completed',finished_at:new Date().toISOString(),finished_by:sys.user.id});for(const je of jes){const e=equipBy(je.equipment_id);e.next_service_on=months(j.service_date,e.interval_months);for(const a of answersFor(je.id).filter(a=>a.answer==='Brist')){sys.tables.issues.push({id:id(),org_id:org(),equipment_id:e.id,item_id:a.item_id,description:a.description,state:'open',opened_by:a.author_id,opened_job_id:j.id})}}persist();}
-   await generateProtocol(j.id,false);sys.banner='Servicen är avslutad och PDF-protokollet framtaget.';sys.alertClass='success';render();
- }catch(e){notify('Kunde inte avsluta service: '+e.message,true)}
+   }catch(e){
+   // Fel efter avslutet får inte se ut som ett misslyckat avslut.
+   if(jobBy(j.id)?.status!=='completed'&&!finalized){notify('Kunde inte avsluta service: '+e.message,true);return;}
+ }
+ const toOffice=live&&sys.officeReady;
+ if(toOffice)await sendToOffice(j.id,'Servicen är avslutad. ');
+ try{await generateProtocol(j.id,false);if(!toOffice)notify('Servicen är avslutad och PDF-protokollet framtaget.');}catch(e){notify('Servicen är avslutad, men PDF:en kunde inte laddas ner: '+e.message,true)}
 }
 function pdfLines(jobId){const j=jobBy(jobId),c=customerBy(j.customer_id),jes=jesFor(jobId),good=[],bad=[],details=[];
  for(const je of jes){const e=equipBy(je.equipment_id),a=answersFor(je.id),failed=a.filter(x=>x.answer==='Brist');if(failed.length)bad.push({e,failed});else good.push(e);details.push({e,points:itemsFor(e),answers:a});}
@@ -404,6 +544,8 @@ async function getPdfLogo(doc){
  }finally{URL.revokeObjectURL(url)}
 }
 async function generateProtocol(jobId,send){
+ // Utan kontrollsvaren skulle protokollet bli tomt.
+ await loadAnswers(jobId);
  const p=pdfLines(jobId);
  const {PDFDocument,StandardFonts,rgb}=await import('https://esm.sh/pdf-lib@1.17.1');
  // Use the compact A4 industrial report only for industrial equipment templates.
@@ -645,6 +787,7 @@ async function generateProtocol(jobId,send){
  const path=org()+'/'+jobId+'/serviceprotokoll-'+new Date().toISOString().replaceAll(':','-')+'-'+id()+'.pdf';
  const {error}=await client.storage.from('service-protocols').upload(path,blob,{contentType:'application/pdf',upsert:false});if(error)throw error;
  await updateRow('service_jobs',jobId,{pdf_path:path});
+ if(send==='store')return;
  const {data:mailResult,error:mailError}=await client.functions.invoke('send-service-report',{body:{job_id:jobId,send:true}});
  if(mailError||!mailResult?.sent)throw new Error('PDF sparad men e-postutskicket kunde inte bekräftas. Kontrollera status innan nytt försök.');
 }
@@ -720,6 +863,9 @@ async function handleAction(a,btn){
   }catch(e){notify('Kunde inte avbryta service: '+e.message,true)}
   return;
  }
+ if(a==='edit-pricing'){if(isAdmin())modal(pricingForm(customerBy(sys.selectedCustomer)));return}
+ if(a==='save-pricing'){await savePricing(btn);return}
+ if(a==='send-office'){await sendToOffice(sys.selectedJob);return}
  if(a==='finalize'){await doFinalize();return}
  if(a==='pdf'){try{await generateProtocol(sys.selectedJob,false)}catch(e){notify(e.message,true)}return}
  if(a==='send-pdf'){if(!live){notify('E-postutskick kräver inloggning.',true);return}const j=jobBy(sys.selectedJob);if(!j||j.status!=='completed'){notify('Avsluta servicen innan du skickar PDF.',true);return}if(!confirm('Skicka PDF-servicerapporten till kundens registrerade e-postadress?'))return;try{await generateProtocol(j.id,true);await refresh();notify('PDF-protokollet har skickats till kunden.')}catch(e){await refresh();notify(e.message,true)}return}
@@ -773,7 +919,7 @@ async function handleSubmit(ev){const form=ev.target;if(!['loginform','customerf
    if(rec.template_id==='GE-BRANDPORT-01'&&!rec.subtype)throw Error('Välj brandportstyp innan du sparar');
    if(v('id'))await updateRow('equipment',v('id'),rec);else await insertRows('equipment',[{org_id:org(),...rec}]);
    if(live&&!publicTest){
-    const existing=table('equipment_catalog');
+    await loadCatalog();const existing=table('equipment_catalog');
     const entries=[['model',rec.manufacturer,rec.model],['motor',rec.manufacturer,rec.motor],['controller',rec.manufacturer,rec.controller]];
     for(const [category,manufacturer,name] of entries){
      if(!manufacturer||!name||existing.some(x=>x.category===category&&x.manufacturer.toLowerCase()===manufacturer.toLowerCase()&&x.name.toLowerCase()===name.toLowerCase()))continue;
@@ -781,7 +927,7 @@ async function handleSubmit(ev){const form=ev.target;if(!['loginform','customerf
      if(error)console.warn('Kunde inte lägga till i förslagsregistret',error.message);
     }
    }
-   sys.modal=null;await refresh();return;
+   catalogLoaded=false;sys.modal=null;await refresh();return;
   }
   if(form.id==='jobform'){
    const es=equipmentFor(v('customer_id'));if(!es.length)throw Error('Kunden saknar serviceobjekt. Lägg till ett först.');
@@ -803,7 +949,9 @@ async function handleSubmit(ev){const form=ev.target;if(!['loginform','customerf
 }
 // Event delegation works with all views and Safari touch interactions.
 document.addEventListener('click',async ev=>{
- const el=ev.target.closest('[data-legacy-review],[data-interval-all],[data-action],[data-nav],[data-customer],[data-job],[data-edit-equipment],[data-replace-equipment],[data-retire-equipment],[data-start-upcoming],[data-resolve],[data-persist-issue],[data-toggle-group],[data-bulk],[data-answer]');if(!el)return;
+ const el=ev.target.closest('[data-legacy-review],[data-interval-all],[data-action],[data-nav],[data-customer],[data-job],[data-edit-equipment],[data-replace-equipment],[data-retire-equipment],[data-start-upcoming],[data-resolve],[data-persist-issue],[data-toggle-group],[data-toggle-remaining],[data-go-port],[data-retry-load],[data-bulk],[data-answer]');if(!el)return;
+ // En snabb dubbeltryckning ska inte råka besvara en punkt på nästa port.
+ if(Date.now()-jumpedAt<700&&el.dataset.answer)return;
  if(el.dataset.action==='close-modal'&&el.classList.contains('modalback')&&ev.target!==el)return;
  try{
   if(el.dataset.intervalAll){
@@ -813,9 +961,9 @@ document.addEventListener('click',async ev=>{
    for(const e of es)await updateRow('equipment',e.id,{interval_months:n,responsible_user:e.responsible_user||sys.user.id});
    await refresh();notify('Serviceintervall sparade för alla objekt.');return;
   }
-  if(el.dataset.nav){sys.view=el.dataset.nav;if(sys.view==='customers')sys.customerDetailOpen=false;sys.banner='';sys.filter='';render();return;}
+  if(el.dataset.nav){sys.portNote='';sys.view=el.dataset.nav;if(sys.view==='customers')sys.customerDetailOpen=false;sys.banner='';sys.filter='';render();return;}
   if(el.dataset.customer){sys.selectedCustomer=el.dataset.customer;sys.customerDetailOpen=true;sys.view='customers';render();window.scrollTo({top:0,behavior:'smooth'});return;}
-  if(el.dataset.job){sys.selectedJob=el.dataset.job;sys.selectedJE=null;sys.groupOpen={};sys.banner='';sys.alertClass='';sys.view='checklist';render();return;}
+  if(el.dataset.job){sys.portNote='';sys.remainingOpen=null;sys.selectedJob=el.dataset.job;sys.selectedJE=null;sys.groupOpen={};sys.banner='';sys.alertClass='';sys.view='checklist';render();return;}
   if(el.dataset.startUpcoming){
    const eq=equipBy(el.dataset.startUpcoming);
    if(!eq||eq.active===false){notify('Serviceobjektet är inte längre aktivt.',true);return;}
@@ -879,7 +1027,7 @@ document.addEventListener('click',async ev=>{
    try{
     await updateRow('legacy_service_issues',issue.id,{state,review_comment:comment.trim(),reviewed_at:new Date().toISOString(),reviewed_by:sys.profile?.display_name||sys.user?.id||'Montör'});
     await refresh();
-    notify(state==='resolved'?'Historisk brist kvitterad som åtgärdad.':'Historisk brist kvitterad som kvarstående.');
+    notify(state==='resolved'?'Historisk brist kvitterad som åtgärdad.':'Historisk brist kvitterad som kvarstående.');advance(sys.selectedJE,false);
    }catch(err){notify('Kunde inte spara kvitteringen: '+(err.message||err),true);}
    return;
   }
@@ -892,10 +1040,10 @@ document.addEventListener('click',async ev=>{
    const record={org_id:org(),issue_id:issue.id,job_id:job.id,decision:'kvarstar',comment:comment.trim(),checked_by:sys.user.id,checked_at:new Date().toISOString()};
    if(existing)await updateRow('issue_service_checks',existing.id,record);
    else await insertRows('issue_service_checks',[record]);
-   await refresh();sys.banner='Brist kontrollerad och markerad som kvarstående.';sys.alertClass='success';render();return;
+   await refresh();sys.banner='Brist kontrollerad och markerad som kvarstående.';sys.alertClass='success';render();advance(sys.selectedJE,false);return;
   }
   if(el.dataset.resolve){const description=prompt('Beskriv hur bristen har åtgärdats:');if(!description)return;if(description.trim().length<3){notify('Beskriv åtgärden mer noggrant.',true);return;}
-   if(live&&!publicTest){const {error}=await client.rpc('resolve_issue',{p_issue:el.dataset.resolve,p_resolution:description});if(error)throw error;await refresh();}
+   if(live&&!publicTest){const {error}=await client.rpc('resolve_issue',{p_issue:el.dataset.resolve,p_resolution:description});if(error)throw error;await refresh();advance(sys.selectedJE,false);}
    else if(publicTest){
     const current=jobBy(sys.selectedJob);
     if(current?.status==='draft'){
@@ -905,10 +1053,16 @@ document.addEventListener('click',async ev=>{
     }
     await updateRow('issues',el.dataset.resolve,{state:'resolved',resolution:description,resolved_by:sys.user.id,resolved_at:new Date().toISOString()});await refresh();}
    else {const issue=first(table('issues'),x=>x.id===el.dataset.resolve);Object.assign(issue,{state:'resolved',resolution:description,resolved_by:sys.user.id,resolved_at:new Date().toISOString()});persist();render();}return;}
-  if(el.dataset.toggleGroup){sys.groupOpen[el.dataset.toggleGroup]=!(sys.groupOpen[el.dataset.toggleGroup]??(el.dataset.toggleGroup.endsWith(itemsFor(equipBy(jeBy(sys.selectedJE)?.equipment_id))[0]?.group)));render();return;}
-  if(el.dataset.approvePort){await approveWholePort(el.dataset.approvePort);return;}
-  if(el.dataset.bulk){await onBulk(el.dataset.bulk);return;}
-  if(el.dataset.answer){const [jeid,itemid,answer]=el.dataset.answer.split('|');await onAnswer(jeid,itemid,answer);return;}
+  if(el.dataset.toggleGroup){sys.groupOpen[el.dataset.toggleGroup]=!sys.groupOpen[el.dataset.toggleGroup];render();return;}
+  if('toggleRemaining' in el.dataset){const shown=el.getAttribute('aria-expanded')==='true';sys.remainingOpen=!shown;render();return;}
+  if(el.dataset.goPort){goToPort(el.dataset.goPort);return;}
+  if(el.dataset.retryLoad){loadErrors.delete(el.dataset.retryLoad);render();return;}
+  if(el.dataset.approvePort){const was=portClear(el.dataset.approvePort);await approveWholePort(el.dataset.approvePort);advance(el.dataset.approvePort,was);return;}
+  if(el.dataset.bulk){const [jeid,cat]=el.dataset.bulk.split('|'),was=portClear(jeid),e=equipBy(jeBy(jeid)?.equipment_id),catDone=()=>itemsFor(e).filter(p=>p.group===cat).every(p=>pointDone(jeid,p));await onBulk(el.dataset.bulk);
+   // Öppna nästa kategori som är kvar på samma port.
+   if(sys.selectedJE===jeid&&!jeDone(jeid)&&catDone()){const start=itemsFor(e).find(p=>!pointDone(jeid,p)).group;for(const p of itemsFor(e))sys.groupOpen[jeid+'|'+p.group]=p.group===start;jumpedAt=Date.now();render();[...document.querySelectorAll('[data-toggle-group]')].find(x=>x.dataset.toggleGroup===jeid+'|'+start)?.scrollIntoView({block:'start'});}
+   advance(jeid,was);return;}
+  if(el.dataset.answer){const [jeid,itemid,answer]=el.dataset.answer.split('|');const was=portClear(jeid);await onAnswer(jeid,itemid,answer);advance(jeid,was);return;}
   if(el.dataset.action)await handleAction(el.dataset.action,el);
  }catch(e){notify('Ett fel uppstod: '+e.message,true)}
 });
@@ -1029,7 +1183,7 @@ document.addEventListener('submit',handleSubmit);
 document.addEventListener('change',async ev=>{if(ev.target.dataset.intervalObject){
  const n=Number(ev.target.value);if(![3,6,12].includes(n))return;
  try{const e=equipBy(ev.target.dataset.intervalObject);await updateRow('equipment',e.id,{interval_months:n,responsible_user:e.responsible_user||sys.user.id});await refresh();notify('Serviceintervall sparat.')}catch(err){notify(err.message,true)}return;
- }if(ev.target.id==='equips'){sys.selectedJE=ev.target.value;sys.groupOpen={};render()} if((ev.target.id==='active-technician'||ev.target.id==='demo-technician')&&(!live||publicTest||sharedLogin)){const p=first(table('profiles'),p=>p.user_id===ev.target.value&&p.active!==false);if(p){sys.profile=p;sys.user={id:p.user_id,email:''};localStorage.setItem(TECHKEY,p.user_id);sys.banner='Aktiv montör: '+p.display_name+'. Nya kontroller registreras på denna montör.';sys.alertClass='success';render()}}});
+ }if(ev.target.id==='equips'){sys.selectedJE=ev.target.value;sys.groupOpen={};sys.portNote='';render()} if((ev.target.id==='active-technician'||ev.target.id==='demo-technician')&&(!live||publicTest||sharedLogin)){const p=first(table('profiles'),p=>p.user_id===ev.target.value&&p.active!==false);if(p){sys.profile=p;sys.user={id:p.user_id,email:''};localStorage.setItem(TECHKEY,p.user_id);sys.banner='Aktiv montör: '+p.display_name+'. Nya kontroller registreras på denna montör.';sys.alertClass='success';render()}}});
 document.addEventListener('change',ev=>{if(['template_id','roll_material'].includes(ev.target.name)&&ev.target.closest('#equipmentform'))refreshCatalogInputs()});
 document.addEventListener('input',ev=>{if(['manufacturer','template_id','roll_material'].includes(ev.target.name)&&ev.target.closest('#equipmentform'))refreshCatalogInputs();if(ev.target.id==='filter'){const start=ev.target.selectionStart;sys.filter=ev.target.value;render();const inp=$('#filter');inp?.focus();inp?.setSelectionRange(start,start)}});
 document.addEventListener('focusout',async ev=>{
@@ -1037,3 +1191,4 @@ document.addEventListener('focusout',async ev=>{
  const [jeid,itemid]=text.dataset.description.split('|'),value=text.value.trim();if(!value)return;const a=ansFor(jeid,itemid);if(a?.answer==='Brist'){try{await saveAnswer(jeid,itemid,'Brist',value);render()}catch(e){notify('Bristen kunde inte sparas: '+e.message,true)}}
 });
 init();
+document.addEventListener('change',ev=>{if(ev.target.matches('#pricingform [name="model"]'))document.querySelectorAll('[data-pricing-panel]').forEach(x=>{x.hidden=x.dataset.pricingPanel!==ev.target.value;});});
